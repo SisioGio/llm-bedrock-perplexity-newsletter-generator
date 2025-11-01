@@ -1,0 +1,405 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  newsletter-ai
+
+
+Globals:
+  Api:
+    Cors:
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+        AllowOrigin: "'*'"
+      
+
+Resources:
+
+  
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      AttributeDefinitions:
+        - AttributeName: job_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: job_id
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+      TimeToLiveSpecification:
+        AttributeName: deleteAt
+        Enabled: true
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      
+      AttributeDefinitions:
+        - AttributeName: email
+          AttributeType: S
+        - AttributeName: api_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: email
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: api_key-index
+          KeySchema:
+            - AttributeName: api_key
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      BillingMode: PAY_PER_REQUEST
+
+
+  OrdersTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        AttributeDefinitions:
+          - AttributeName: order_id
+            AttributeType: S
+          - AttributeName: email
+            AttributeType: S
+        KeySchema:
+          - AttributeName: order_id
+            KeyType: HASH
+        GlobalSecondaryIndexes:
+          - IndexName: email-index
+            KeySchema:
+              - AttributeName: email
+                KeyType: HASH
+            Projection:
+              ProjectionType: ALL
+
+        BillingMode: PAY_PER_REQUEST
+
+  MarketingTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      AttributeDefinitions:
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: email
+          KeyType: HASH
+          
+      BillingMode: PAY_PER_REQUEST
+
+
+  BackgroundFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.lambda_handler
+      Runtime: python3.8
+      CodeUri: src/execute/
+      Role: !GetAtt LambdaExecutionRole.Arn
+      MemorySize: 512
+      Timeout: 600
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref JobsTable
+
+
+  UsersFunctions:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.lambda_handler
+      Runtime: python3.8
+      CodeUri: src/users/
+      Role: !GetAtt LambdaExecutionRole.Arn
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          USERS_TABLE_NAME: !Ref UsersTable
+          ORDERS_TABLE_NAME: !Ref OrdersTable
+      Events:
+        StartApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /users/{proxy+}
+            Method: ANY
+            Auth:
+                Authorizer: MyLambdaAuthorizer
+  
+  
+  StartFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.lambda_handler
+      Runtime: python3.8
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: src/start/
+      MemorySize: 512
+      Timeout: 30
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref JobsTable
+          LAMBDA_PROCESS: !Ref BackgroundFunction
+      Events:
+        StartApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /job/start
+            Method: POST
+            Auth:
+                Authorizer: ApiKeyAuthorizer
+
+
+  CheckJobStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.lambda_handler
+      Runtime: python3.8
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: src/status/
+      MemorySize: 512
+      Timeout: 60
+      Environment:
+        Variables:
+          TABLE_NAME: JobsTable
+          
+      Events:
+        StatusApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /job/status
+            Method: GET
+            Auth:
+                Authorizer: ApiKeyAuthorizer
+
+
+  AuthFunctions:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.lambda_handler
+      Runtime: python3.8
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: src/auth/
+      MemorySize: 1024
+      Timeout: 60
+      Events:
+        StatusApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /auth/{proxy+}
+            Method: ANY
+      Environment:
+          Variables:
+            TABLE_NAME: !Ref UsersTable
+            SECRET_KEY: "SECRET_KEY"
+            REFRESH_SECRET_KEY: f"REFRESH_SECRET_KEY"
+            FRONTEND_BASE_URL: "https://www.docaiextractor.com"
+            JWT_EXPIRATION: 3600
+            ACCESS_TOKEN_EXPIRATION: 3600
+  
+  PaymentCreate:
+      Type: AWS::Serverless::Function
+      Properties:
+        Handler: app.lambda_handler
+        Runtime: python3.8
+        Role: !GetAtt LambdaExecutionRole.Arn
+        CodeUri: src/payment_create/
+        MemorySize: 512
+        Timeout: 60
+        Environment:
+          Variables:
+            STRIPE_KEY: 'STRIPE_KEY'
+            TABLE_ORDERS: !Ref OrdersTable
+            
+        Events:
+          StatusApi:
+            Type: Api
+            Properties:
+              RestApiId: !Ref ApiGateway
+              Path: /payment/create
+              Method: POST
+              Auth:
+                Authorizer: MyLambdaAuthorizer
+
+
+  PaymentWebHook:
+        Type: AWS::Serverless::Function
+        Properties:
+          Handler: app.lambda_handler
+          Runtime: python3.8
+          Role: !GetAtt LambdaExecutionRole.Arn
+          CodeUri: src/payment_hook/
+          MemorySize: 512
+          Timeout: 60
+          Environment:
+            Variables:
+              STRIPE_KEY: 'STRIPE_KEY'
+              STRIPE_WEBHOOK_SECRET: 'STRIPE_WEBHOOK_SECRET'
+              TABLE_ORDERS: !Ref OrdersTable
+              TABLE_USERS: !Ref UsersTable
+          Events:
+            StatusApi:
+              Type: Api
+              Properties:
+                RestApiId: !Ref ApiGateway
+                Path: /payment/confirm
+                Method: POST             
+
+  ContactFunctions:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.lambda_handler
+      Runtime: python3.8
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: src/contact/
+      MemorySize: 1024
+      Timeout: 60
+      Events:
+        StatusApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /contact/
+            Method: POST
+
+  NewsLetterFunctions:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.lambda_handler
+      Runtime: python3.8
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: src/marketing/
+      MemorySize: 1024
+      Timeout: 60
+      Environment:
+          Variables:
+            USERS_TABLE: !Ref UsersTable
+            MARKETING_TABLE: !Ref MarketingTable
+
+      Events:
+        StatusApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /newsletter/
+            Method: POST
+
+  AuthorizerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.authorizer
+      Runtime: python3.8
+      Role: !GetAtt LambdaExecutionRole.Arn
+      CodeUri: src/authorizer/
+      MemorySize: 1024
+      Timeout: 60
+      Environment:
+          Variables:
+            SECRET_KEY: "SECRET_KEY"
+  
+  ApiKeyAuthorizerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Handler: app.lambda_handler
+      Runtime: python3.8
+      MemorySize: 1024
+      Timeout: 60
+      CodeUri: src/api_key_authorizer/
+      Environment:
+        Variables:
+          USERS_TABLE: !Ref UsersTable
+
+  # API Gateway for Lambda Functions (provides endpoints)
+  ApiGateway:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: NewsletterApi
+      Description: API for the Document Processing System
+      StageName: prod
+      Cors:
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+        AllowOrigin: "'*'"
+      Auth:
+        Authorizers:
+          MyLambdaAuthorizer:
+            FunctionArn: !GetAtt AuthorizerFunction.Arn
+            FunctionPayloadType: REQUEST
+            AuthorizerResultTtlInSeconds: 0
+            Identity:
+              Headers:
+                - Authorization
+          ApiKeyAuthorizer:
+            FunctionArn: !GetAtt ApiKeyAuthorizerFunction.Arn
+            FunctionPayloadType: REQUEST
+            AuthorizerResultTtlInSeconds: 0
+            Identity:
+              Headers:
+                - x-api-key
+
+      MethodSettings:
+        - ResourcePath: "/contact"
+          HttpMethod: "POST"
+          CacheTtlInSeconds: 0
+
+
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: 
+                - lambda.amazonaws.com
+            Action: 
+              - sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaBedrockDynamoDBPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - "dynamodb:PutItem"
+                  - "dynamodb:GetItem"
+                  - "dynamodb:UpdateItem"
+                  - "dynamodb:Query"
+                  - "dynamodb:Scan"
+                  - "dynamodb:DeleteItem"
+                Resource:
+                 
+                  - !GetAtt UsersTable.Arn
+                  - !Sub "${UsersTable.Arn}/index/*"
+                  - !GetAtt JobsTable.Arn
+              - Effect: Allow
+                Action:
+                  - "bedrock:InvokeModel"
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - "lambda:InvokeFunction"
+                Resource:  "*"
+              - Effect: Allow
+                Action:
+                  - "logs:CreateLogGroup"
+                  - "logs:CreateLogStream"
+                  - "logs:PutLogEvents"
+                  - "ses:SendEmail"
+                  - "ses:SendRawEmail"
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - "s3:*"
+                  
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - "states:StartExecution"
+                Resource: "*"
+Outputs:
+  ApiUrl:
+    Description: "API Gateway URL"
+    Value: !Sub "https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/prod"
